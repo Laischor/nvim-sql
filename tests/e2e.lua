@@ -1056,4 +1056,88 @@ local remaining = vim.api.nvim_tabpage_list_wins(0)
 local rem_buf = vim.api.nvim_win_get_buf(remaining[1])
 step("close: one empty buffer remains", #remaining == 1 and vim.api.nvim_buf_get_name(rem_buf) == "" and vim.api.nvim_buf_line_count(rem_buf) == 1, vim.api.nvim_buf_get_name(rem_buf))
 
+-- :bd of the last normal window leaves only plugin windows; their options must not leak
+local function win_opts()
+  local wo = vim.wo
+  return ("nu=%s rnu=%s scl=%s cul=%s wrap=%s wfh=%s winbar=%s"):format(
+    wo.number, wo.relativenumber, wo.signcolumn, wo.cursorline, wo.wrap, wo.winfixheight, wo.winbar)
+end
+local function fresh_window()
+  vim.cmd("tabnew | tabonly")
+  vim.cmd("set number relativenumber signcolumn=yes nocursorline wrap nowinfixheight")
+  vim.cmd("edit " .. tmp .. "/leak.sql")
+  return win_opts()
+end
+local function render_grid()
+  grid.render({ columns = { { name = "id", type = "int" } }, rows = { { 1 } }, row_count = 1 }, { conn = "testdb/main" })
+end
+
+local want = fresh_window()
+render_grid()
+vim.cmd("bd")
+step("leak: :bd leaves the grid window", vim.api.nvim_get_current_win() == grid_win(), vim.api.nvim_buf_get_name(0))
+step("leak: grid itself has no numbers", vim.wo.number == false, win_opts())
+vim.cmd("edit " .. tmp .. "/after_bd.sql")
+step("leak: grid options stay out of :edit", win_opts() == want, win_opts())
+vim.cmd("vsplit " .. tmp .. "/after_split.sql")
+step("leak: grid options stay out of :vsplit", win_opts() == want, win_opts())
+grid.close()
+
+want = fresh_window()
+render_grid()
+vim.cmd("bd")
+grid.close()
+step("leak: empty buffer after close has user options", win_opts() == want, win_opts())
+
+want = fresh_window()
+sqledit.tree()
+vim.cmd("wincmd p | bd")
+vim.cmd("edit " .. tmp .. "/after_tree.sql")
+step("leak: tree options stay out of :edit", win_opts() == want, win_opts())
+
+-- grid window reused for a file: header goes, the file window stays, the next result gets a new grid
+fresh_window()
+render_grid()
+vim.cmd("bd")
+local reused = vim.api.nvim_get_current_win()
+vim.cmd("edit " .. tmp .. "/reused.sql")
+drain(100)
+step("reuse: orphaned header closes", #vim.api.nvim_tabpage_list_wins(0) == 1, tostring(#vim.api.nvim_tabpage_list_wins(0)))
+render_grid()
+step("reuse: next result opens a new grid", grid_win() ~= nil and grid_win() ~= reused, tostring(grid_win()))
+step("reuse: file window untouched", vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(reused)):match("reused%.sql$") ~= nil and vim.wo[reused].winbar == "", vim.wo[reused].winbar)
+grid.close()
+step("reuse: close keeps the file window", vim.api.nvim_win_is_valid(reused) and #vim.api.nvim_tabpage_list_wins(0) == 1)
+
+-- back to the grid buffer in the reused window: the pair is rebuilt around it
+fresh_window()
+render_grid()
+vim.cmd("bd")
+vim.cmd("edit " .. tmp .. "/reused.sql")
+drain(100)
+vim.cmd("buffer #")
+drain(100)
+step("reattach: header and winbar are back", #vim.api.nvim_tabpage_list_wins(0) == 2 and g_winbar():match("1 row") ~= nil, g_winbar())
+render_grid()
+step("reattach: next result reuses the pair", #vim.api.nvim_tabpage_list_wins(0) == 2, tostring(#vim.api.nvim_tabpage_list_wins(0)))
+grid.close()
+step("reattach: close works", grid_win() == nil and #vim.api.nvim_tabpage_list_wins(0) == 1)
+
+-- reuse and re-render in the same tick: the scheduled cleanup must not close the new grid
+fresh_window()
+render_grid()
+vim.api.nvim_win_close(grid_win(), true)
+render_grid()
+drain(100)
+step("reuse: late cleanup spares a new grid", grid_win() ~= nil and #vim.api.nvim_tabpage_list_wins(0) == 3, tostring(#vim.api.nvim_tabpage_list_wins(0)))
+
+-- :q in the grid when only the pair is left
+want = fresh_window()
+render_grid()
+vim.cmd("bd")
+local q_ok, q_err = pcall(vim.cmd, "quit")
+drain(100)
+step("quit: :q in a lone grid pair raises nothing", q_ok, q_err)
+step("quit: one window with user options remains", #vim.api.nvim_tabpage_list_wins(0) == 1 and win_opts() == want, win_opts())
+
 finish()

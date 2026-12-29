@@ -1,9 +1,6 @@
--- Tree sidebar: servers → databases → schemas → tables → columns.
--- Secondary browsing next to the fuzzy pickers, built for fast keyboard
--- navigation: l/h drill and climb, <CR> on a table opens its data in the
--- grid (the cursor stays in the tree). Children load lazily and are
--- cached; R refetches a node's subtree.
+-- Tree sidebar: servers → databases → schemas → tables → columns, loaded lazily and cached.
 local rpc = require("sqledit.rpc")
+local scratch = require("sqledit.scratch")
 
 local M = {}
 
@@ -20,10 +17,7 @@ local function notify_err(msg)
   vim.notify("sqledit: " .. msg, vim.log.levels.ERROR)
 end
 
--- ------------------------------------------------------------------ nodes
--- node = {kind, parent, expanded, loaded, loading, children, ...kind fields}
--- conn (a connInfo) sits on the node that owns the connection: database
--- nodes for postgres, server nodes for sqlite.
+-- node = {kind, parent, expanded, loaded, loading, children, ...}; conn sits on database (pg) or server (sqlite) nodes
 
 local function conn_of(node)
   while node do
@@ -52,8 +46,7 @@ local function schema_nodes(parent, objects)
       parent = s,
     })
   end
-  -- a lone schema (sqlite "main", plain public-only postgres) is noise:
-  -- skip the level and hang its tables directly under the parent
+  -- a lone schema is noise: hang its tables directly under the parent
   if #order == 1 then
     for _, t in ipairs(order[1].children) do
       t.parent = parent
@@ -174,9 +167,7 @@ local function redraw()
   if not (state.buf and vim.api.nvim_buf_is_valid(state.buf)) then
     return
   end
-  local keep = state.win
-    and vim.api.nvim_win_is_valid(state.win)
-    and state.nodes[vim.api.nvim_win_get_cursor(state.win)[1]]
+  local keep = scratch.shows(state.win, state.buf) and state.nodes[vim.api.nvim_win_get_cursor(state.win)[1]]
 
   local lines, map = {}, {}
   flatten(state.roots or {}, 0, lines, map)
@@ -204,7 +195,7 @@ local function redraw()
   end
 
   -- keep the cursor on the node it was on, even when lines shifted
-  if keep and state.win and vim.api.nvim_win_is_valid(state.win) then
+  if keep and scratch.shows(state.win, state.buf) then
     for i, node in ipairs(map) do
       if node == keep then
         vim.api.nvim_win_set_cursor(state.win, { i, 0 })
@@ -274,8 +265,7 @@ local function open_table(node)
   sqledit.run(sql, conn_of(node))
 end
 
----<CR>: open a table's data, toggle everything else. `node` defaults to
----the cursor node (same for the other actions below).
+---<CR>: open a table's data, toggle everything else; `node` defaults to the cursor node.
 function M.activate(node)
   node = node or node_at_cursor()
   if not node then
@@ -321,8 +311,7 @@ function M.climb(node)
   end
 end
 
----R: drop the node's cached subtree and refetch (columns of a column's
----table, otherwise the node itself).
+---R: drop the node's cached subtree and refetch (on a column: its table's).
 function M.refresh(node)
   node = node or node_at_cursor()
   if not node then
@@ -343,8 +332,7 @@ function M.refresh(node)
   end
 end
 
----c: make this node's connection the global default (query buffers opened
----from here on run against it).
+---c: make this node's connection the global default.
 function M.use_connection(node)
   node = node or node_at_cursor()
   if not node then
@@ -360,15 +348,10 @@ end
 
 -- ----------------------------------------------------------------- window
 local function ensure_buffer()
-  if state.buf and vim.api.nvim_buf_is_valid(state.buf) then
+  if scratch.usable(state.buf) then
     return
   end
-  state.buf = vim.api.nvim_create_buf(false, true)
-  vim.bo[state.buf].buftype = "nofile"
-  vim.bo[state.buf].bufhidden = "hide"
-  vim.bo[state.buf].swapfile = false
-  vim.bo[state.buf].filetype = "sqledit_tree"
-  vim.api.nvim_buf_set_name(state.buf, "sqledit://tree")
+  state.buf = scratch.ensure(state.buf, "sqledit://tree", "sqledit_tree")
 
   local function map(lhs, fn, desc)
     vim.keymap.set("n", lhs, function()
@@ -402,19 +385,20 @@ end
 
 function M.open()
   ensure_buffer()
-  if state.win and vim.api.nvim_win_is_valid(state.win) then
+  if scratch.shows(state.win, state.buf) then
     vim.api.nvim_set_current_win(state.win)
     return
   end
   vim.cmd("topleft 34vsplit")
   state.win = vim.api.nvim_get_current_win()
   vim.api.nvim_win_set_buf(state.win, state.buf)
-  vim.wo[state.win].wrap = false
-  vim.wo[state.win].number = false
-  vim.wo[state.win].relativenumber = false
-  vim.wo[state.win].signcolumn = "no"
-  vim.wo[state.win].cursorline = true
-  vim.wo[state.win].winfixwidth = true
+  -- [0] = :setlocal; plain vim.wo[win] leaks into every buffer/split opened from here
+  vim.wo[state.win][0].wrap = false
+  vim.wo[state.win][0].number = false
+  vim.wo[state.win][0].relativenumber = false
+  vim.wo[state.win][0].signcolumn = "no"
+  vim.wo[state.win][0].cursorline = true
+  vim.wo[state.win][0].winfixwidth = true
   if state.roots then
     redraw() -- reopening keeps the previous expansion state
   else
@@ -423,14 +407,16 @@ function M.open()
 end
 
 function M.close()
-  if state.win and vim.api.nvim_win_is_valid(state.win) then
-    vim.api.nvim_win_close(state.win, true)
+  -- E444 on the last window becomes "show an empty buffer"
+  if scratch.shows(state.win, state.buf) and not pcall(vim.api.nvim_win_close, state.win, true) then
+    vim.api.nvim_win_set_buf(state.win, vim.api.nvim_create_buf(true, false))
+    vim.wo[state.win].winfixwidth = false -- survives the buffer switch
   end
   state.win = nil
 end
 
 function M.toggle()
-  if state.win and vim.api.nvim_win_is_valid(state.win) then
+  if scratch.shows(state.win, state.buf) then
     M.close()
   else
     M.open()

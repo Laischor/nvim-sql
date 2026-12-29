@@ -1,5 +1,7 @@
 -- Aligned result grid; editable (parameterized UPDATE … WHERE <pk>) for single-table SELECTs with the pk present.
 local rpc = require("sqledit.rpc")
+local scratch = require("sqledit.scratch")
+local shows = scratch.shows
 
 local M = {}
 
@@ -68,21 +70,11 @@ local function quote_ident(name)
 end
 
 local function ensure_buffers()
-  if state.buf and vim.api.nvim_buf_is_valid(state.buf) then
+  if scratch.usable(state.buf) and scratch.usable(state.header_buf) then
     return
   end
-  state.buf = vim.api.nvim_create_buf(false, true)
-  vim.bo[state.buf].buftype = "nofile"
-  vim.bo[state.buf].bufhidden = "hide"
-  vim.bo[state.buf].swapfile = false
-  vim.bo[state.buf].filetype = "sqledit_grid"
-  vim.api.nvim_buf_set_name(state.buf, "sqledit://results")
-
-  state.header_buf = vim.api.nvim_create_buf(false, true)
-  vim.bo[state.header_buf].buftype = "nofile"
-  vim.bo[state.header_buf].bufhidden = "hide"
-  vim.bo[state.header_buf].swapfile = false
-  vim.api.nvim_buf_set_name(state.header_buf, "sqledit://header")
+  state.buf = scratch.ensure(state.buf, "sqledit://results", "sqledit_grid")
+  state.header_buf = scratch.ensure(state.header_buf, "sqledit://header")
 
   for _, buf in ipairs({ state.buf, state.header_buf }) do
     vim.keymap.set("n", "q", function()
@@ -162,14 +154,22 @@ local function ensure_buffers()
       M.update_winbar()
     end,
   })
+  vim.api.nvim_create_autocmd("BufWinEnter", {
+    group = group,
+    buffer = state.buf,
+    callback = vim.schedule_wrap(function()
+      M.reattach()
+    end),
+  })
+end
+
+local function pair_intact()
+  return shows(state.win, state.buf) and shows(state.header_win, state.header_buf)
 end
 
 ---Mirror the data window's horizontal scroll into the header window.
 local function sync_header_scroll()
-  if
-    not (state.win and vim.api.nvim_win_is_valid(state.win))
-    or not (state.header_win and vim.api.nvim_win_is_valid(state.header_win))
-  then
+  if not pair_intact() then
     return
   end
   local leftcol = vim.api.nvim_win_call(state.win, function()
@@ -183,21 +183,13 @@ local function sync_header_scroll()
 end
 
 function M.close()
+  pcall(vim.api.nvim_del_augroup_by_name, "sqledit_grid_win")
   -- header first; E444 on the last window becomes "show an empty buffer"
-  for _, win in ipairs({ state.header_win, state.win }) do
-    if win and vim.api.nvim_win_is_valid(win) and not pcall(vim.api.nvim_win_close, win, false) then
+  for _, pair in ipairs({ { state.header_win, state.header_buf }, { state.win, state.buf } }) do
+    local win, buf = pair[1], pair[2]
+    if shows(win, buf) and not pcall(vim.api.nvim_win_close, win, false) then
       vim.api.nvim_win_set_buf(win, vim.api.nvim_create_buf(true, false))
-      for opt, value in pairs({
-        wrap = vim.o.wrap,
-        number = vim.o.number,
-        relativenumber = vim.o.relativenumber,
-        signcolumn = vim.o.signcolumn,
-        cursorline = vim.o.cursorline,
-        winfixheight = false,
-        winbar = "",
-      }) do
-        vim.wo[win][opt] = value
-      end
+      vim.wo[win].winfixheight = false -- survives the buffer switch
     end
   end
   state.win, state.header_win = nil, nil
@@ -205,49 +197,53 @@ end
 
 local function ensure_windows()
   ensure_buffers()
-  local data_ok = state.win and vim.api.nvim_win_is_valid(state.win)
-  local header_ok = state.header_win and vim.api.nvim_win_is_valid(state.header_win)
-  if data_ok and header_ok then
+  if pair_intact() then
     return
   end
   M.close() -- drop a half-broken pair before rebuilding
 
   local prev = vim.api.nvim_get_current_win()
-  vim.cmd("botright split")
+  local shown = vim.fn.bufwinid(state.buf)
+  if shown ~= -1 then
+    vim.api.nvim_set_current_win(shown)
+  else
+    vim.cmd("botright split")
+  end
   state.win = vim.api.nvim_get_current_win()
   vim.api.nvim_win_set_buf(state.win, state.buf)
   vim.cmd("aboveleft 1split")
   state.header_win = vim.api.nvim_get_current_win()
   vim.api.nvim_win_set_buf(state.header_win, state.header_buf)
 
+  -- [0] = :setlocal; plain vim.wo[win] leaks into every buffer/split opened from here
   for _, win in ipairs({ state.win, state.header_win }) do
-    vim.wo[win].wrap = false
-    vim.wo[win].number = false
-    vim.wo[win].relativenumber = false
-    vim.wo[win].signcolumn = "no"
+    vim.wo[win][0].wrap = false
+    vim.wo[win][0].number = false
+    vim.wo[win][0].relativenumber = false
+    vim.wo[win][0].signcolumn = "no"
   end
-  vim.wo[state.win].cursorline = true
-  vim.wo[state.header_win].winfixheight = true
-  vim.wo[state.header_win].winbar = ""
+  vim.wo[state.win][0].cursorline = true
+  vim.wo[state.header_win][0].winfixheight = true
+  vim.wo[state.header_win][0].winbar = ""
 
   local group = vim.api.nvim_create_augroup("sqledit_grid_win", { clear = true })
   -- no window pattern: it would only match the first window scrolled in a batch (e.g. after a resize)
   vim.api.nvim_create_autocmd("WinScrolled", { group = group, callback = sync_header_scroll })
-  -- one window of the pair closes -> take the other with it
-  vim.api.nvim_create_autocmd("WinClosed", {
+  -- one window of the pair closes or gets another buffer -> take the other with it
+  vim.api.nvim_create_autocmd({ "WinClosed", "BufEnter" }, {
     group = group,
-    pattern = { tostring(state.win), tostring(state.header_win) },
-    callback = function()
-      vim.schedule(M.close)
-    end,
-    once = true,
+    callback = vim.schedule_wrap(function()
+      if not pair_intact() then
+        M.close()
+      end
+    end),
   })
   -- header is display-only: window movement passes through it
   vim.api.nvim_create_autocmd("WinEnter", {
     group = group,
     buffer = state.header_buf,
     callback = function()
-      if vim.api.nvim_get_current_win() ~= state.header_win then
+      if vim.api.nvim_get_current_win() ~= state.header_win or not shows(state.win, state.buf) then
         return
       end
       local from = vim.fn.win_getid(vim.fn.winnr("#"))
@@ -271,7 +267,7 @@ local function redraw()
 
   local widths, numeric = {}, {}
   for i, col in ipairs(cols) do
-    widths[i] = vim.fn.strdisplaywidth(col.name)
+    widths[i] = vim.fn.strdisplaywidth(cell_text(col.name))
     numeric[i] = true
   end
   local cells = {}
@@ -293,7 +289,7 @@ local function redraw()
 
   local header = {}
   for i, col in ipairs(cols) do
-    header[i] = pad(col.name, widths[i], false)
+    header[i] = pad(cell_text(col.name), widths[i], false)
   end
   state.status_text = ("%s%s  •  %d row(s)%s  •  %dms%s%s"):format(
     meta.conn,
@@ -340,11 +336,35 @@ local function redraw()
   M.update_winbar()
 end
 
+local function redraw_at(cursor)
+  redraw()
+  local last = vim.api.nvim_buf_line_count(state.buf)
+  vim.api.nvim_win_set_cursor(state.win, { math.min(cursor[1], last), cursor[2] })
+end
+
+---Show local changes to `result`, unless the grid was closed or shows another one by now.
+local function refresh(result)
+  if state.result == result and pair_intact() then
+    redraw_at(vim.api.nvim_win_get_cursor(state.win))
+  end
+end
+
+---Rebuild the pair when the grid buffer comes back into a window (`<C-^>`, `:b`).
+function M.reattach()
+  local win = vim.fn.bufwinid(state.buf)
+  if state.result and win ~= -1 and not pair_intact() then
+    redraw_at(vim.api.nvim_win_get_cursor(win))
+  end
+end
+
 ---@param meta {conn: string, adapter: string, prod: boolean, sql: string, source: table|nil, summary: string|nil, rerun: function|nil}
 function M.render(result, meta)
   state.result = result
   state.meta = meta
   state.table_columns = nil
+  if pair_intact() and vim.api.nvim_win_get_tabpage(state.win) ~= vim.api.nvim_get_current_tabpage() then
+    M.close() -- the grid follows into the tab the query runs in
+  end
   redraw()
   if #(result.rows or {}) > 0 then
     vim.api.nvim_win_set_cursor(state.win, { 1, 0 })
@@ -376,7 +396,7 @@ end
 
 ---Current column index under the cursor (also for the header lines).
 function M.current_column()
-  if not (state.win and vim.api.nvim_win_is_valid(state.win)) then
+  if not shows(state.win, state.buf) then
     return nil
   end
   return column_at(vim.api.nvim_win_get_cursor(state.win)[2] + 1)
@@ -405,7 +425,7 @@ function M.pick_column()
   vim.ui.select(cols, {
     prompt = "Column",
     format_item = function(c)
-      return c.name .. "  (" .. (c.type or "") .. ")"
+      return cell_text(c.name) .. "  (" .. (c.type or "") .. ")"
     end,
   }, function(_, idx)
     if idx then
@@ -416,21 +436,21 @@ end
 
 ---Winbar: status line plus current column n/total, name, type.
 function M.update_winbar()
-  if not (state.win and vim.api.nvim_win_is_valid(state.win) and state.result) then
+  if not (shows(state.win, state.buf) and state.result) then
     return
   end
   local text = (rpc.tx[state.meta.conn] and "[TX]  •  " or "") .. (state.status_text or "")
   local i = M.current_column()
   if i then
     local col = state.result.columns[i]
-    text = ("col %d/%d: %s (%s)  •  %s"):format(i, #state.result.columns, col.name, col.type or "?", text)
+    text = ("col %d/%d: %s (%s)  •  %s"):format(i, #state.result.columns, cell_text(col.name), col.type or "?", text)
   end
-  vim.wo[state.win].winbar = text:gsub("%%", "%%%%")
+  vim.wo[state.win][0].winbar = text:gsub("%%", "%%%%")
 end
 
 ---Cell under the cursor in the grid window, or nil.
 local function cell_at_cursor()
-  if not (state.win and vim.api.nvim_win_is_valid(state.win)) then
+  if not shows(state.win, state.buf) then
     return nil
   end
   local pos = vim.api.nvim_win_get_cursor(state.win)
@@ -630,7 +650,7 @@ local function apply_update(rows, col, input)
       end
       if not src_idx then
         -- source column not in the result: can't mirror locally, refetch
-        if state.meta.rerun then
+        if state.result == result and pair_intact() and state.meta.rerun then
           state.meta.rerun()
         end
         vim.notify(("sqledit: copied %s into %s for %d row(s) in %s.%s"):format(
@@ -650,9 +670,7 @@ local function apply_update(rows, col, input)
         result.rows[row][col] = stored
       end
     end
-    local cursor = vim.api.nvim_win_get_cursor(state.win)
-    redraw()
-    vim.api.nvim_win_set_cursor(state.win, cursor)
+    refresh(result)
     vim.notify(("sqledit: updated %d row(s) in %s.%s.%s"):format(#rows, src.schema, src.table_, col_name))
   end)
 end
@@ -1139,9 +1157,7 @@ function M.paste_cells()
           result.rows[r][c1 + j] = clip.rows[i][j + 1]
         end
       end
-      local cursor = vim.api.nvim_win_get_cursor(state.win)
-      redraw()
-      vim.api.nvim_win_set_cursor(state.win, cursor)
+      refresh(result)
       vim.notify(("sqledit: updated %d row(s) in %s.%s"):format(#rows, src.schema, src.table_))
     end)
   end)
@@ -1203,11 +1219,7 @@ function M.delete_rows()
         table.remove(result.rows, r)
       end
       result.row_count = #result.rows
-      local cursor = vim.api.nvim_win_get_cursor(state.win)
-      redraw()
-      if #result.rows > 0 then
-        vim.api.nvim_win_set_cursor(state.win, { math.min(cursor[1], #result.rows), cursor[2] })
-      end
+      refresh(result)
       vim.notify(("sqledit: deleted %d row(s) from %s.%s"):format(#rows, src.schema, src.table_))
     end)
   end)
@@ -1500,9 +1512,7 @@ function M.null_cells()
           result.rows[r][c] = vim.NIL
         end
       end
-      local cursor = vim.api.nvim_win_get_cursor(state.win)
-      redraw()
-      vim.api.nvim_win_set_cursor(state.win, cursor)
+      refresh(result)
       vim.notify(("sqledit: set %d cell(s) to NULL in %s.%s"):format(#rows * ncols, src.schema, src.table_))
     end)
   end)
