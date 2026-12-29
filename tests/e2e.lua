@@ -1140,4 +1140,284 @@ drain(100)
 step("quit: :q in a lone grid pair raises nothing", q_ok, q_err)
 step("quit: one window with user options remains", #vim.api.nvim_tabpage_list_wins(0) == 1 and win_opts() == want, win_opts())
 
+-- ------------------------------------------------------- editable detection
+local detect = require("sqledit.source").detect
+for _, case in ipairs({
+  -- sql, result column count, "schema.table" or nil, plain flags per column
+  { "SELECT * FROM pets", 3, "pets", "yyy" },
+  { 'select * from "main"."pets" LIMIT 5;', 3, "main.pets", "yyy" },
+  { 'SELECT * FROM "my, table" t WHERE x = 1', 1, "my, table", "y" },
+  { "SELECT p.id, p.name AS name FROM pets AS p ORDER BY 1, 2", 2, "pets", "yy" },
+  { "SELECT owner_id AS id, name FROM dogs", 2, "dogs", "ny" },
+  { "SELECT owner_id id, max(a, b), name FROM dogs", 3, "dogs", "nny" },
+  { "SELECT 1 AS x, *, lower(name) AS name FROM pets", 5, "pets", "nyyyn" },
+  { "SELECT valid_from, name -- , from\nFROM pets /* , toys */ WHERE name = 'a, from b'", 2, "pets", "yy" },
+  { "SELECT id FROM pets", 2, "pets", "nn" }, -- count mismatch: trust nothing
+  { "SELECT * FROM pets, dogs", 6, nil },
+  { "SELECT * FROM pets p, dogs d", 6, nil },
+  { "SELECT * FROM pets JOIN dogs USING (id)", 5, nil },
+  { "SELECT * FROM generate_series(1, 3)", 1, nil },
+  { "SELECT * FROM (SELECT * FROM pets)", 3, nil },
+  { "SELECT (SELECT max(id) FROM dogs) AS id, name FROM pets", 2, nil },
+  { "SELECT DISTINCT name FROM pets", 1, nil },
+  { "SELECT * INTO pets2 FROM pets", 3, nil },
+  { "SELECT 'open FROM pets", 1, nil },
+}) do
+  local src = detect(case[1])
+  local got = src and ((src.schema and src.schema .. "." or "") .. src.table_) or nil
+  local flags = ""
+  for i = 1, src and case[2] or 0 do
+    flags = flags .. (src.is_plain(i, case[2]) and "y" or "n")
+  end
+  step("detect: " .. case[1]:gsub("\n", " "), got == case[3] and flags == (case[4] or ""), tostring(got) .. " " .. flags)
+end
+
+-- ------------------------------------------- edits stay on their row and db
+local function other_sync(sql)
+  local _, e, r = await(function(cb)
+    rpc.request("query", { id = "otherdb/main", sql = sql }, cb)
+  end)
+  return e, r
+end
+await(function(cb)
+  rpc.request("connect", { server = "otherdb" }, cb)
+end)
+local test_conn = { id = "testdb/main", adapter = "sqlite", prod = false }
+local other_conn = { id = "otherdb/main", adapter = "sqlite", prod = false }
+for _, sync in ipairs({ query_sync, other_sync }) do
+  sync("CREATE TABLE safe_owner (id integer primary key, name text)")
+  sync("CREATE TABLE safe_dog (id integer primary key, owner_id int REFERENCES safe_owner(id), name text)")
+  sync("INSERT INTO safe_dog VALUES (1, 2, 'd1'), (2, 1, 'd2')")
+end
+query_sync("INSERT INTO safe_owner VALUES (1, 'test-1'), (2, 'test-2')")
+other_sync("INSERT INTO safe_owner VALUES (1, 'other-1'), (2, 'other-2')")
+
+local function show(sql, conn, cell)
+  sqledit.run(sql, conn)
+  drain(200)
+  vim.api.nvim_set_current_win(grid_win())
+  vim.api.nvim_win_set_cursor(grid_win(), { 1, 0 })
+  for _ = 2, cell or 1 do
+    grid.next_column()
+  end
+end
+local function dump(sync, tbl)
+  local _, r = sync("SELECT * FROM " .. tbl .. " ORDER BY id")
+  return vim.json.encode(r.rows)
+end
+
+fresh_window()
+capture_notify()
+vim.ui.input = function(_, cb)
+  cb("OOPS")
+end
+local before = dump(query_sync, "safe_dog") .. dump(query_sync, "safe_owner")
+show("SELECT * FROM safe_owner, safe_dog WHERE owner_id = safe_owner.id", test_conn, 2)
+grid.edit_cell()
+drain(200)
+step("safe: comma join is read-only", dump(query_sync, "safe_dog") .. dump(query_sync, "safe_owner") == before and last_err():match("not editable") ~= nil, last_err())
+show("SELECT owner_id AS id, name FROM safe_dog WHERE id = 1", test_conn, 2)
+grid.edit_cell()
+drain(200)
+step("safe: aliased column is no primary key", dump(query_sync, "safe_dog") .. dump(query_sync, "safe_owner") == before and last_err():match("primary key column") ~= nil, last_err())
+show("SELECT id, name AS owner_id FROM safe_dog", test_conn, 2)
+grid.edit_cell()
+drain(200)
+step("safe: aliased column is not editable", dump(query_sync, "safe_dog") .. dump(query_sync, "safe_owner") == before and last_err():match("aliased") ~= nil, last_err())
+
+-- grid switches databases while the edit prompt is open
+local pending_input
+vim.ui.input = function(_, cb)
+  pending_input = cb
+end
+show("SELECT * FROM safe_owner", test_conn, 2)
+grid.edit_cell()
+drain(200)
+show("SELECT * FROM safe_owner ORDER BY id DESC", other_conn, 2)
+pending_input("OOPS")
+drain(200)
+step(
+  "safe: prompt of a replaced result changes nothing",
+  dump(query_sync, "safe_owner"):match("OOPS") == nil and dump(other_sync, "safe_owner"):match("OOPS") == nil and last_err():match("another result") ~= nil,
+  last_err()
+)
+
+-- grid switches databases while the insert form is open
+show("SELECT * FROM safe_owner", test_conn)
+grid.insert_row()
+drain(200)
+local form_win = vim.api.nvim_get_current_win()
+vim.api.nvim_buf_set_lines(0, 0, -1, false, { "", "from-form" })
+show("SELECT * FROM safe_owner", other_conn)
+vim.api.nvim_set_current_win(form_win)
+vim.cmd("write")
+drain(300)
+step(
+  "safe: insert form keeps its database",
+  dump(query_sync, "safe_owner"):match("from%-form") ~= nil and dump(other_sync, "safe_owner"):match("from%-form") == nil,
+  dump(other_sync, "safe_owner")
+)
+step("safe: insert leaves the newer result alone", g_winbar():match("otherdb/main") ~= nil, g_winbar())
+
+-- gd follows on the grid's connection, not the global one
+sqledit.use_connection(test_conn)
+show("SELECT * FROM safe_dog", other_conn, 2)
+grid.fk_jump()
+drain(300)
+step("safe: gd stays on the grid's connection", grid_text():match("other%-2") ~= nil, grid_text())
+
+-- --------------------------------------------------------------- prod guard
+local prod_conn = { id = "testdb/main", adapter = "sqlite", prod = true }
+vim.fn.confirm = function(prompt)
+  table.insert(confirm_prompts, prompt)
+  return 2
+end
+for sql, asks in pairs({
+  ["REPLACE INTO pets VALUES (1, 'x', 1)"] = true,
+  ["MERGE INTO pets USING dogs ON true WHEN MATCHED THEN DO NOTHING"] = true,
+  ["SELECT * INTO pets2 FROM pets"] = true,
+  ["CALL cleanup()"] = true,
+  ["SELECT 1; do $$ begin end $$"] = true,
+  ["-- note\ncopy pets FROM '/tmp/x'"] = true,
+  ["/* note */ REFRESH MATERIALIZED VIEW mv"] = true,
+  ["SELECT replace(name, 'a', 'b') FROM pets"] = false,
+  ["SELECT id, comment FROM pets WHERE 1 = 0"] = false,
+}) do
+  confirm_prompts = {}
+  sqledit.run(sql, prod_conn)
+  step("prod: " .. (asks and "asks" or "no prompt") .. " — " .. sql:gsub("\n", " "), (#confirm_prompts == 1) == asks)
+end
+drain(200)
+
+-- ------------------------------------------------- :bd in the plugin windows
+fresh_window()
+show("SELECT * FROM safe_owner", test_conn)
+local maps = #vim.api.nvim_buf_get_keymap(grid_buf(), "n")
+vim.cmd("bd")
+drain(100)
+show("SELECT * FROM safe_owner", test_conn)
+local gb = vim.bo[grid_buf()]
+step("bd: grid keeps keymaps", maps > 0 and #vim.api.nvim_buf_get_keymap(grid_buf(), "n") == maps, tostring(#vim.api.nvim_buf_get_keymap(grid_buf(), "n")))
+step("bd: grid keeps options", gb.buftype == "nofile" and gb.bufhidden == "hide" and not gb.swapfile and gb.filetype == "sqledit_grid" and not gb.buflisted)
+step("bd: grid shows the result", grid_text():match("test%-1") ~= nil and g_header():match("name") ~= nil, grid_text())
+local grid_nr = grid_buf()
+vim.cmd("bd")
+drain(100)
+vim.cmd("buffer " .. grid_nr)
+drain(100)
+step("bd: grid restored by :buffer", grid_text():match("test%-1") ~= nil and #vim.api.nvim_buf_get_keymap(grid_nr, "n") == maps, grid_text())
+vim.cmd("bwipeout! " .. find_buf("sqledit://header"))
+drain(100)
+show("SELECT * FROM safe_owner", test_conn)
+step("bd: wiped header comes back", g_header():match("name") ~= nil and grid_win() ~= nil, g_header())
+grid.close()
+
+fresh_window()
+sqledit.tree()
+drain(200)
+local tree_maps = #vim.api.nvim_buf_get_keymap(0, "n")
+vim.cmd("bd")
+sqledit.tree()
+drain(200)
+step("bd: tree keeps keymaps", tree_maps > 0 and #vim.api.nvim_buf_get_keymap(0, "n") == tree_maps, tostring(#vim.api.nvim_buf_get_keymap(0, "n")))
+step("bd: tree keeps its lines", table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n"):match("testdb") ~= nil)
+local tree_win = vim.api.nvim_get_current_win()
+vim.cmd("edit " .. tmp .. "/in_tree.sql")
+sqledit.tree()
+step("bd: tree toggle spares a reused window", vim.api.nvim_win_is_valid(tree_win) and vim.api.nvim_get_current_win() ~= tree_win)
+
+-- q in the tree as the last window
+want = fresh_window()
+sqledit.tree()
+vim.cmd("only")
+local tree_ok, tree_err = pcall(require("sqledit.tree").close)
+step("tree: close as last window, no E444", tree_ok and win_opts() == want and vim.api.nvim_buf_get_name(0) == "", tree_err or win_opts())
+
+-- line break in a column name (sqlite names expressions after their text)
+show("SELECT 1\n + 1", test_conn)
+step("header: line break in a column name", g_header():match("^1␤ %+ 1") ~= nil and g_winbar():match("1␤ %+ 1") ~= nil, g_header())
+
+-- grid closed while an UPDATE is in flight
+fresh_window()
+show("SELECT * FROM safe_owner ORDER BY id", test_conn, 2)
+local real_request = rpc.request
+rpc.request = function(method, params, cb)
+  real_request(method, params, function(...)
+    if method == "query" then
+      grid.close()
+    end
+    cb(...)
+  end)
+end
+vim.ui.input = function(_, cb)
+  cb("inflight")
+end
+capture_notify()
+local cb_ok, cb_err = pcall(function()
+  grid.edit_cell()
+  drain(300)
+end)
+rpc.request = real_request
+step("inflight: update lands, closed grid stays closed", cb_ok and grid_win() == nil and dump(query_sync, "safe_owner"):match("inflight") ~= nil and last_err():match("updated 1 row") ~= nil, cb_err or last_err())
+
+-- the grid follows into the tab the query runs in
+fresh_window()
+show("SELECT * FROM safe_owner", test_conn)
+vim.cmd("tabnew")
+sqledit.run("SELECT * FROM safe_dog", test_conn)
+drain(200)
+step("tab: grid follows the query", #vim.api.nvim_tabpage_list_wins(0) == 3 and #vim.api.nvim_list_wins() == 4 and vim.api.nvim_win_get_tabpage(grid_win()) == vim.api.nvim_get_current_tabpage())
+vim.cmd("tabonly")
+
+-- unqualified table: the oid decides, a name in several schemas is refused
+local columns_of
+rpc.request = function(method, params, cb)
+  if method == "objects" then
+    cb(nil, { objects = {
+      { schema = "audit", name = "users", oid = 11 },
+      { schema = "public", name = "users", oid = 22 },
+    } })
+  elseif method == "columns" then
+    columns_of = params.schema .. "." .. params.table
+    cb(nil, { columns = { { name = "id", type = "int4", pk = true }, { name = "name", type = "text" } } })
+  end
+end
+vim.ui.input = function(_, cb)
+  cb(nil)
+end
+for _, oid in ipairs({ 22, 0 }) do
+  local src = detect("SELECT * FROM users")
+  src.oid = oid ~= 0 and oid or nil
+  grid.render(
+    { columns = { { name = "id" }, { name = "name" } }, rows = { { 1, "x" } }, row_count = 1 },
+    { conn = "pg/x", adapter = "postgres", sql = "SELECT * FROM users", source = src }
+  )
+  columns_of = nil
+  capture_notify()
+  grid.edit_cell()
+  if oid == 22 then
+    step("schema: oid picks the queried table", columns_of == "public.users", tostring(columns_of))
+  else
+    step("schema: ambiguous name is refused", columns_of == nil and last_err():match("several schemas") ~= nil, last_err())
+  end
+end
+rpc.request = real_request
+grid.close()
+
+-- disconnect with an open transaction asks first
+sqledit.use_connection(test_conn)
+sqledit.begin()
+drain(200)
+for _, answer in ipairs({ 2, 1 }) do
+  confirm_prompts = {}
+  vim.fn.confirm = function(prompt)
+    table.insert(confirm_prompts, prompt)
+    return answer
+  end
+  sqledit.disconnect()
+  drain(100)
+  local connected = sqledit.current() ~= nil
+  step("disconnect: open transaction, answer " .. answer, #confirm_prompts == 1 and connected == (answer == 2), confirm_prompts[1])
+end
+
 finish()

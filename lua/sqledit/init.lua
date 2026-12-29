@@ -159,47 +159,33 @@ function M.status()
   return c.id .. (c.prod and " [PROD]" or "") .. (rpc.tx[c.id] and " [TX]" or "")
 end
 
-local WRITE_RE = vim.regex([[\v<(insert|update|delete|drop|alter|truncate|create|grant|revoke|vacuum|reindex)>]])
+-- "into" covers REPLACE/MERGE INTO and SELECT … INTO
+local WRITE_RE = vim.regex([[\v<(insert|update|delete|drop|alter|truncate|create|grant|revoke|vacuum|reindex|into)>]])
+
+-- too common as names to match anywhere: only at the start of a line or statement
+local WRITE_START = {
+  call = true, ["do"] = true, copy = true, merge = true, replace = true, refresh = true,
+  execute = true, comment = true, cluster = true, import = true, reassign = true,
+}
 
 local function is_write(sql)
-  return WRITE_RE:match_str(sql:lower()) ~= nil
+  local s = sql:lower()
+  if WRITE_RE:match_str(s) then
+    return true
+  end
+  -- also with comments cut, for "/* x */ CALL …"
+  for _, text in ipairs({ s, (s:gsub("/%*.-%*/", " ")) }) do
+    for word in ("\n" .. text):gmatch("[\n;]%s*([%a_]+)") do
+      if WRITE_START[word] then
+        return true
+      end
+    end
+  end
+  return false
 end
 
 local function quote_ident(name)
   return '"' .. name:gsub('"', '""') .. '"'
-end
-
----@return {schema, table_}|nil for a plain single-table SELECT (editable grid).
-local function detect_source(sql)
-  local s = sql:lower()
-  if not s:match("^%s*select%f[%W]") then
-    return nil
-  end
-  for _, kw in ipairs({ "join", "group", "union", "distinct", "having" }) do
-    if s:match("%f[%w]" .. kw .. "%f[%W]") then
-      return nil
-    end
-  end
-  local from_count = 0
-  for _ in s:gmatch("%f[%w]from%f[%W]") do
-    from_count = from_count + 1
-  end
-  if from_count ~= 1 then
-    return nil
-  end
-  local token = sql:match("[fF][rR][oO][mM]%s+([%w_%.\"]+)")
-  if not token or token:find(",", 1, true) then
-    return nil
-  end
-  token = token:gsub('"', "")
-  local schema, tbl = token:match("^([%w_]+)%.([%w_]+)$")
-  if not schema then
-    tbl = token:match("^[%w_]+$")
-    if not tbl then
-      return nil
-    end
-  end
-  return { schema = schema, table_ = tbl }
 end
 
 ---The grid shows one result: the last one with columns, else the last one.
@@ -264,12 +250,16 @@ function M.run(sql, conn)
     if not shown then
       return
     end
+    local source = require("sqledit.source").detect(shown.sql)
+    for _, col in ipairs(source and shown.columns or {}) do
+      source.oid = source.oid or col.table_oid
+    end
     grid.render(shown, {
       conn = c.id,
       adapter = c.adapter,
       prod = c.prod,
       sql = shown.sql,
-      source = detect_source(shown.sql),
+      source = source,
       summary = #results > 1 and summarize(results) or nil,
       rerun = function()
         M.run(shown.sql, c)
@@ -617,6 +607,12 @@ function M.disconnect()
   local c = effective_conn(0)
   if not c then
     return
+  end
+  if rpc.tx[c.id] then
+    local prompt = ("Open transaction on %s%s — disconnecting rolls it back."):format(c.id, c.prod and " [PROD]" or "")
+    if vim.fn.confirm(prompt, "&Disconnect\n&Cancel", 2, "Warning") ~= 1 then
+      return
+    end
   end
   rpc.request("disconnect", { id = c.id }, function() end)
   if state.current and state.current.id == c.id then

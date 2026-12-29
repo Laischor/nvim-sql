@@ -37,9 +37,11 @@ maintenance database (postgres) or `main` (sqlite). The returned `id`
 
 ### `query {id, sql, max_rows?, params?}` → result
 ```
-{columns: [{name, type}], rows: [[...]], row_count, more,
+{columns: [{name, type, table_oid?}], rows: [[...]], row_count, more,
  rows_affected, duration_ms, tx}
 ```
+- `table_oid` (postgres) is the table a column comes from, absent for
+  expressions; match it against `oid` from `objects`.
 - One statement. `max_rows` defaults to 500; `more: true` means the result
   was truncated.
 - `params` are positional (`$1…` postgres, `?` sqlite) and must be strings
@@ -77,8 +79,9 @@ without one are errors. `disconnect` rolls an open transaction back.
 sqlite has no autocommit probe, so its state follows the statements'
 first word (`begin`/`savepoint` open, `commit`/`end`/`rollback` close).
 
-### `objects {id}` → `{objects: [{schema, name, type}]}`
+### `objects {id}` → `{objects: [{schema, name, type, oid?}]}`
 Tables, views, matviews. `type` ∈ `table | view | matview | foreign`.
+`oid` is postgres only.
 
 ### `columns {id, schema, table}` → `{columns: [{name, type, not_null, pk, fk?}]}`
 `fk` is present on single-column foreign keys: `{schema, table, column}`.

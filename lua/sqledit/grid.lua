@@ -466,39 +466,76 @@ local function cell_at_cursor()
   end
 end
 
-local function get_table_columns(cb)
-  if state.table_columns then
-    cb(state.table_columns)
+---@return boolean true (and complains) when another result replaced the one an action started on
+local function superseded(meta)
+  if state.meta == meta then
+    return false
+  end
+  notify_err("the grid shows another result by now — nothing changed")
+  return true
+end
+
+---@return boolean result column i is the table column of that name (no alias, no expression)
+local function is_table_column(i)
+  local src = state.meta.source
+  return src.is_plain == nil or src.is_plain(i, #state.result.columns)
+end
+
+---@return boolean the grid still (or again, after a re-run) shows meta's query
+local function same_query(meta)
+  return state.meta.conn == meta.conn and state.meta.sql == meta.sql
+end
+
+---cb(columns, meta); `rowless` actions stay pinned to meta, row-bound ones stop once the grid moved on.
+local function get_table_columns(cb, rowless, meta)
+  meta = meta or state.meta
+  if state.table_columns and state.meta == meta then
+    cb(state.table_columns, meta)
     return
   end
-  local src = state.meta.source
+  local src = meta.source
   if not src.schema then
     -- unqualified table in the query: resolve its schema first
-    rpc.request("objects", { id = state.meta.conn }, function(err, res)
+    rpc.request("objects", { id = meta.conn }, function(err, res)
       if err then
         notify_err(err)
         return
       end
-      local lname = src.table_:lower()
-      for _, o in ipairs(res.objects or {}) do
-        if o.name:lower() == lname then
-          src.schema = o.schema
-          src.table_ = o.name
-          get_table_columns(cb)
-          return
-        end
+      if not rowless and superseded(meta) then
+        return
       end
-      notify_err(("table %q not found in schema — not editable"):format(src.table_))
+      -- the oid is exact; a name alone may exist in several schemas
+      local lname = src.table_:lower()
+      local matches = vim.tbl_filter(function(o)
+        if src.oid then
+          return o.oid == src.oid
+        end
+        return o.name:lower() == lname
+      end, res.objects or {})
+      if #matches == 0 then
+        notify_err(("table %q not found in schema — not editable"):format(src.table_))
+      elseif #matches > 1 then
+        notify_err(("table %q exists in several schemas — write schema.%s in the query"):format(src.table_, src.table_))
+      else
+        src.schema, src.table_ = matches[1].schema, matches[1].name
+        get_table_columns(cb, rowless, meta)
+      end
     end)
     return
   end
-  rpc.request("columns", { id = state.meta.conn, schema = src.schema, table = src.table_ }, function(err, res)
+  rpc.request("columns", { id = meta.conn, schema = src.schema, table = src.table_ }, function(err, res)
     if err then
       notify_err(err)
       return
     end
-    state.table_columns = res.columns or {}
-    cb(state.table_columns)
+    if not rowless and superseded(meta) then
+      return
+    end
+    local cols = res.columns or {}
+    if state.meta == meta then
+      state.table_columns = cols
+    end
+    cb(cols, meta)
   end)
 end
 
@@ -513,8 +550,8 @@ local function to_input(v)
   return tostring(v)
 end
 
-local function placeholder(n)
-  return state.meta.adapter == "postgres" and ("$" .. n) or "?"
+local function placeholder(n, meta)
+  return (meta or state.meta).adapter == "postgres" and ("$" .. n) or "?"
 end
 
 ---@return string[]|nil pk condition groups (one per row, appends params), or nil + error.
@@ -529,7 +566,9 @@ local function build_pk_where(table_cols, rows, params)
   end
   local col_index = {}
   for i, c in ipairs(result.columns) do
-    col_index[c.name] = i
+    if is_table_column(i) then
+      col_index[c.name] = i
+    end
   end
   local groups = {}
   for _, row in ipairs(rows) do
@@ -596,6 +635,14 @@ local function apply_update(rows, col, input)
     set_expr = placeholder(1)
   end
 
+  local src_idx
+  for i, c in ipairs(result.columns) do
+    if c.name == copy_col and is_table_column(i) then
+      src_idx = i
+      break
+    end
+  end
+
   local groups, gerr = build_pk_where(table_cols, rows, params)
   if not groups then
     notify_err(gerr)
@@ -641,13 +688,6 @@ local function apply_update(rows, col, input)
       return
     end
     if copy_col then
-      local src_idx
-      for i, c in ipairs(result.columns) do
-        if c.name == copy_col then
-          src_idx = i
-          break
-        end
-      end
       if not src_idx then
         -- source column not in the result: can't mirror locally, refetch
         if state.result == result and pair_intact() and state.meta.rerun then
@@ -701,7 +741,7 @@ function M.fk_jump()
     local col_name = state.result.columns[col].name
     local fk
     for _, c in ipairs(table_cols) do
-      if c.name == col_name then
+      if c.name == col_name and is_table_column(col) then
         fk = c.fk
         break
       end
@@ -725,7 +765,8 @@ function M.fk_jump()
       quote_ident(fk.column),
       sql_literal(value)
     )
-    require("sqledit").run(sql)
+    local meta = state.meta
+    require("sqledit").run(sql, { id = meta.conn, adapter = meta.adapter, prod = meta.prod })
   end)
 end
 
@@ -735,7 +776,7 @@ local function start_edit(rows, col)
     local col_name = state.result.columns[col].name
     local known = false
     for _, c in ipairs(table_cols) do
-      if c.name == col_name then
+      if c.name == col_name and is_table_column(col) then
         known = true
         break
       end
@@ -761,8 +802,9 @@ local function start_edit(rows, col)
     end
     local prompt = #rows > 1 and ("%s.%s (%d rows) = "):format(state.meta.source.table_, col_name, #rows)
       or ("%s.%s = "):format(state.meta.source.table_, col_name)
+    local meta = state.meta
     vim.ui.input({ prompt = prompt, default = prefill }, function(input)
-      if input == nil then -- cancelled
+      if input == nil or superseded(meta) then -- nil: cancelled
         return
       end
       apply_update(rows, col, input)
@@ -860,7 +902,7 @@ function M.yank(fmt)
     -- resolves the schema of an unqualified table as a side effect
     get_table_columns(function()
       finish(transfer.to_insert(src.schema, src.table_, cols, rows))
-    end)
+    end, true)
   end
 end
 
@@ -882,7 +924,7 @@ function M.paste()
     notify_err("paste: " .. rows)
     return
   end
-  get_table_columns(function(table_cols)
+  get_table_columns(function(table_cols, meta)
     -- exact name first, then case-insensitive
     local known, known_ci = {}, {}
     for _, c in ipairs(table_cols) do
@@ -903,14 +945,14 @@ function M.paste()
         return c.name
       end, table_cols)
       notify_err(("paste: no matching columns on %s\n  payload: %s\n  table:   %s"):format(
-        state.meta.source.table_,
+        meta.source.table_,
         table.concat(cols, ", "),
         table.concat(table_names, ", ")
       ))
       return
     end
 
-    local src = state.meta.source
+    local src = meta.source
     local pk_names = {}
     for _, c in ipairs(table_cols) do
       if c.pk then
@@ -929,12 +971,12 @@ function M.paste()
       #rows,
       src.schema,
       src.table_,
-      state.meta.conn,
-      state.meta.prod and " [PROD]" or "",
+      meta.conn,
+      meta.prod and " [PROD]" or "",
       table.concat(col_names, ", "),
       #dropped > 0 and ("\n  ignored (not on table): " .. table.concat(dropped, ", ")) or ""
     )
-    local style = state.meta.prod and "Warning" or "Question"
+    local style = meta.prod and "Warning" or "Question"
     if #pk_names > 0 then
       -- pasted pk values usually collide — offer to let the db assign them
       prompt = prompt .. "\n  primary key in payload: " .. table.concat(pk_names, ", ")
@@ -970,7 +1012,7 @@ function M.paste()
         else
           table.insert(params, tostring(v))
         end
-        vals[i] = placeholder(#params)
+        vals[i] = placeholder(#params, meta)
       end
       table.insert(tuples, "(" .. table.concat(vals, ", ") .. ")")
     end
@@ -981,17 +1023,17 @@ function M.paste()
       table.concat(tuples, ", ")
     )
 
-    rpc.request("query", { id = state.meta.conn, sql = sql, params = params }, function(err, res)
+    rpc.request("query", { id = meta.conn, sql = sql, params = params }, function(err, res)
       if err then
         notify_err(err)
         return
       end
       vim.notify(("sqledit: inserted %d row(s) into %s.%s"):format(res.rows_affected or 0, src.schema, src.table_))
-      if state.meta.rerun then
-        state.meta.rerun()
+      if meta.rerun and same_query(meta) then
+        meta.rerun()
       end
     end)
-  end)
+  end, true)
 end
 
 ---Yank the visual cell block for visual `p` in another grid; TSV copy to register + clipboard.
@@ -1087,7 +1129,7 @@ function M.paste_cells()
     end
     for c = c1, c2 do
       local name = result.columns[c].name
-      if not known[name] then
+      if not known[name] or not is_table_column(c) then
         notify_err(("%q is not a column of %s.%s (computed/aliased?)"):format(name, src.schema, src.table_))
         return
       end
@@ -1230,8 +1272,8 @@ function M.insert_row()
   if not editable_or_complain() then
     return
   end
-  get_table_columns(function(table_cols)
-    local src = state.meta.source
+  get_table_columns(function(table_cols, meta)
+    local src = meta.source
     local buf = vim.api.nvim_create_buf(false, false)
     vim.bo[buf].buftype = "acwrite"
     vim.bo[buf].bufhidden = "wipe"
@@ -1299,7 +1341,7 @@ function M.insert_row()
       width = width,
       height = height,
       border = "rounded",
-      title = (" INSERT INTO %s.%s%s "):format(src.schema, src.table_, state.meta.prod and "  [PROD]" or ""),
+      title = (" INSERT INTO %s.%s%s "):format(src.schema, src.table_, meta.prod and "  [PROD]" or ""),
       title_pos = "center",
       footer = " <CR>/:w insert · <Tab> field · NULL = null · '' = empty · q close ",
       footer_pos = "center",
@@ -1357,7 +1399,7 @@ function M.insert_row()
             else
               table.insert(params, value)
             end
-            table.insert(vals, placeholder(#params))
+            table.insert(vals, placeholder(#params, meta))
           end
         end
         if #names == 0 then
@@ -1370,14 +1412,14 @@ function M.insert_row()
           table.concat(names, ", "),
           table.concat(vals, ", ")
         )
-        if state.meta.prod then
+        if meta.prod then
           local prompt = ("Insert into %s.%s on PROD (%s)?\n\n  %s"):format(
-            src.schema, src.table_, state.meta.conn, sql)
+            src.schema, src.table_, meta.conn, sql)
           if vim.fn.confirm(prompt, "&Yes\n&No", 2, "Warning") ~= 1 then
             return
           end
         end
-        rpc.request("query", { id = state.meta.conn, sql = sql, params = params }, function(qerr)
+        rpc.request("query", { id = meta.conn, sql = sql, params = params }, function(qerr)
           if qerr then
             notify_err(qerr)
             return
@@ -1386,14 +1428,14 @@ function M.insert_row()
           if vim.api.nvim_win_is_valid(win) then
             vim.api.nvim_win_close(win, true)
           end
-          vim.notify(("sqledit: inserted 1 row into %s.%s"):format(src.schema, src.table_))
-          if state.meta.rerun then
-            state.meta.rerun()
+          vim.notify(("sqledit: inserted 1 row into %s.%s on %s"):format(src.schema, src.table_, meta.conn))
+          if meta.rerun and same_query(meta) then
+            meta.rerun()
           end
         end)
       end,
     })
-  end)
+  end, true)
 end
 
 ---Edit the cell under the cursor.
@@ -1455,7 +1497,7 @@ function M.null_cells()
     local sets, names = {}, {}
     for c = c1, c2 do
       local name = result.columns[c].name
-      if not known[name] then
+      if not known[name] or not is_table_column(c) then
         notify_err(("%q is not a column of %s.%s (computed/aliased?)"):format(name, src.schema, src.table_))
         return
       end

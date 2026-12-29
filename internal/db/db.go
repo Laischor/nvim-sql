@@ -15,6 +15,7 @@ type Object struct {
 	Schema string `json:"schema"`
 	Name   string `json:"name"`
 	Type   string `json:"type"` // table | view | matview | foreign
+	OID    uint32 `json:"oid,omitempty"`
 }
 
 // FKRef is the target of a single-column foreign key.
@@ -34,8 +35,9 @@ type Column struct {
 }
 
 type ColumnMeta struct {
-	Name string `json:"name"`
-	Type string `json:"type"`
+	Name     string `json:"name"`
+	Type     string `json:"type"`
+	TableOID uint32 `json:"table_oid,omitempty"` // postgres: table the column comes from
 }
 
 type Result struct {

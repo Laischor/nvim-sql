@@ -85,8 +85,8 @@ editing instead of a re-implementation.
   edits, deletes, pastes included — everything on that connection), look
   at the result, `:Sqledit commit` or `:Sqledit rollback`. A `BEGIN;`
   typed into a query works the same way. The statusline and grid winbar
-  show `[TX]` while one is open; disconnecting rolls it back. On prod,
-  commit asks first.
+  show `[TX]` while one is open; disconnecting rolls it back (and asks
+  first). On prod, commit asks first.
 - **Prod guard** — servers marked `prod = true` get a warning tag and a
   confirm prompt before any write statement, including cell edits, and
   before committing a transaction.

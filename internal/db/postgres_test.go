@@ -131,6 +131,31 @@ func TestPGEndToEnd(t *testing.T) {
 		t.Fatalf("unexpected fk: %+v", cols)
 	}
 
+	// result columns name their table by oid, whatever the search_path
+	ownersOID := uint32(0)
+	for _, o := range objs {
+		if o.Schema == "sqledit_t" && o.Name == "owners" {
+			ownersOID = o.OID
+		}
+	}
+	sr, err := conn.Script(ctx, "SET search_path = sqledit_t; SELECT id, 1 AS x FROM owners; RESET search_path", 10)
+	if err != nil || sr.Failed != nil {
+		t.Fatalf("search_path script: %v %+v", err, sr)
+	}
+	if c := sr.Results[1].Columns; ownersOID == 0 || c[0].TableOID != ownersOID || c[1].TableOID != 0 {
+		t.Fatalf("table oid: want %d, got %+v", ownersOID, c)
+	}
+
+	// same text, new table: the oid must not come from a statement cache
+	sr, err = conn.Script(ctx, `CREATE TABLE sqledit_t.again (id int); SELECT * FROM sqledit_t.again;
+		DROP TABLE sqledit_t.again; CREATE TABLE sqledit_t.again (id int); SELECT * FROM sqledit_t.again`, 10)
+	if err != nil || sr.Failed != nil {
+		t.Fatalf("recreate script: %v %+v", err, sr)
+	}
+	if a, b := sr.Results[1].Columns[0].TableOID, sr.Results[4].Columns[0].TableOID; a == 0 || a == b {
+		t.Fatalf("stale table oid: %d, %d", a, b)
+	}
+
 	name := func() string {
 		t.Helper()
 		r, err := conn.Query(ctx, "SELECT name FROM sqledit_t.dogs WHERE id = 1", nil, 10)
@@ -141,7 +166,7 @@ func TestPGEndToEnd(t *testing.T) {
 	}
 
 	// script: several statements, last one a SELECT
-	sr, err := conn.Script(ctx, `
+	sr, err = conn.Script(ctx, `
 		UPDATE sqledit_t.dogs SET name = 'rex' WHERE id = 1;
 		SELECT name FROM sqledit_t.dogs WHERE id = 1; -- check`, 10)
 	if err != nil {

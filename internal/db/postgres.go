@@ -222,7 +222,9 @@ func (c *PGConn) Script(ctx context.Context, sqlText string, maxRows int) (*Scri
 
 func pgQuery(ctx context.Context, q pgQuerier, sqlText string, params []any, maxRows int) (*Result, error) {
 	start := time.Now()
-	rows, err := q.Query(ctx, sqlText, params...)
+	// no statement cache: its table oids go stale after SET search_path or DROP/CREATE
+	args := append([]any{pgx.QueryExecModeDescribeExec}, params...)
+	rows, err := q.Query(ctx, sqlText, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -236,7 +238,7 @@ func pgQuery(ctx context.Context, q pgQuerier, sqlText string, params []any, max
 		if t, ok := typeMap.TypeForOID(fd.DataTypeOID); ok {
 			typeName = t.Name
 		}
-		res.Columns[i] = ColumnMeta{Name: fd.Name, Type: typeName}
+		res.Columns[i] = ColumnMeta{Name: fd.Name, Type: typeName, TableOID: fd.TableOID}
 	}
 
 	for rows.Next() {
@@ -306,7 +308,8 @@ func (c *PGConn) Objects(ctx context.Context) ([]Object, error) {
 		       CASE c.relkind
 		         WHEN 'r' THEN 'table' WHEN 'p' THEN 'table'
 		         WHEN 'v' THEN 'view'  WHEN 'm' THEN 'matview'
-		         WHEN 'f' THEN 'foreign' END
+		         WHEN 'f' THEN 'foreign' END,
+		       c.oid
 		FROM pg_class c
 		JOIN pg_namespace n ON n.oid = c.relnamespace
 		WHERE c.relkind IN ('r','p','v','m','f')
