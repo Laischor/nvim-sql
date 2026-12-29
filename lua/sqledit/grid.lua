@@ -1,6 +1,7 @@
 -- Aligned result grid; editable (parameterized UPDATE … WHERE <pk>) for single-table SELECTs with the pk present.
 local rpc = require("sqledit.rpc")
 local scratch = require("sqledit.scratch")
+local to_text = require("sqledit.transfer").to_text
 local shows = scratch.shows
 
 local M = {}
@@ -30,12 +31,7 @@ local function cell_text(v)
   if v == nil or v == vim.NIL then
     return "NULL"
   end
-  local t = type(v)
-  if t == "table" then
-    return vim.json.encode(v)
-  end
-  local s = tostring(v)
-  s = s:gsub("[\n\r\t]", { ["\n"] = "␤", ["\r"] = "", ["\t"] = " " })
+  local s = to_text(v):gsub("[\n\r\t]", { ["\n"] = "␤", ["\r"] = "", ["\t"] = " " })
   return s
 end
 
@@ -260,6 +256,20 @@ local function ensure_windows()
   vim.api.nvim_set_current_win(prev)
 end
 
+local NON_FINITE = { NaN = true, Infinity = true, ["-Infinity"] = true }
+
+---@return boolean number, or one sent as text (integer beyond a float64, NaN, ±Infinity)
+local function is_numeric(v, col_type)
+  if type(v) ~= "string" then
+    return type(v) == "number"
+  end
+  local t = col_type or ""
+  if t:match("int") then
+    return v:match("^%-?%d+$") ~= nil
+  end
+  return NON_FINITE[v] ~= nil and (t:match("float") or t:match("real")) ~= nil
+end
+
 local function redraw()
   local result, meta = state.result, state.meta
   local cols = result.columns or {}
@@ -275,7 +285,7 @@ local function redraw()
     cells[r] = {}
     for i = 1, #cols do
       local v = row[i]
-      if v ~= nil and v ~= vim.NIL and type(v) ~= "number" then
+      if v ~= nil and v ~= vim.NIL and not is_numeric(v, cols[i].type) then
         numeric[i] = false
       end
       local s = truncate(cell_text(v), MAX_CELL_WIDTH)
@@ -544,10 +554,7 @@ local function to_input(v)
   if v == nil or v == vim.NIL then
     return "NULL"
   end
-  if type(v) == "table" then
-    return vim.json.encode(v)
-  end
-  return tostring(v)
+  return to_text(v)
 end
 
 local function placeholder(n, meta)
@@ -582,7 +589,7 @@ local function build_pk_where(table_cols, rows, params)
       if v == nil or v == vim.NIL then
         table.insert(conds, quote_ident(pk.name) .. " IS NULL")
       else
-        table.insert(params, tostring(v))
+        table.insert(params, to_text(v))
         table.insert(conds, quote_ident(pk.name) .. " = " .. placeholder(#params))
       end
     end
@@ -704,7 +711,9 @@ local function apply_update(rows, col, input)
       for _, row in ipairs(rows) do
         -- keep numbers numeric so alignment survives the local update
         local stored = new_value
-        if stored ~= vim.NIL and tonumber(stored) ~= nil and type(result.rows[row][col]) == "number" then
+        local digits = stored ~= vim.NIL and #stored:gsub("%D", "") or 0
+        local fits = digits > 0 and digits <= 15 and tonumber(stored) ~= nil
+        if fits and type(result.rows[row][col]) == "number" then
           stored = tonumber(stored)
         end
         result.rows[row][col] = stored
@@ -718,7 +727,7 @@ end
 ---@return string SQL literal for a cell value ('' doubling for strings).
 local function sql_literal(v)
   if type(v) == "number" then
-    return tostring(v)
+    return to_text(v)
   end
   return "'" .. tostring(v):gsub("'", "''") .. "'"
 end
@@ -1007,10 +1016,8 @@ function M.paste()
         local v = row[k.idx]
         if v == nil or v == vim.NIL then
           table.insert(params, vim.NIL)
-        elseif type(v) == "table" then
-          table.insert(params, vim.json.encode(v))
         else
-          table.insert(params, tostring(v))
+          table.insert(params, to_text(v))
         end
         vals[i] = placeholder(#params, meta)
       end
@@ -1083,14 +1090,7 @@ function M.yank_cell()
     return
   end
   local v = state.result.rows[row][col]
-  local text
-  if v == nil or v == vim.NIL then
-    text = "NULL"
-  elseif type(v) == "table" then
-    text = vim.json.encode(v)
-  else
-    text = tostring(v)
-  end
+  local text = to_input(v)
   vim.fn.setreg('"', text)
   pcall(vim.fn.setreg, "+", text)
   vim.notify(("sqledit: yanked %s (%d chars)"):format(state.result.columns[col].name, #text))
@@ -1142,10 +1142,8 @@ function M.paste_cells()
         local v = clip.rows[i][j + 1]
         if v == nil or v == vim.NIL then
           table.insert(params, vim.NIL)
-        elseif type(v) == "table" then
-          table.insert(params, vim.json.encode(v))
         else
-          table.insert(params, tostring(v))
+          table.insert(params, to_text(v))
         end
         table.insert(sets, quote_ident(result.columns[c1 + j].name) .. " = " .. placeholder(#params))
       end

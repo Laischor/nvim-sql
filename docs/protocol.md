@@ -48,7 +48,9 @@ maintenance database (postgres) or `main` (sqlite). The returned `id`
   or null — servers cast text to the column type. Used by the edit grid so
   values are never concatenated into SQL.
 - Cell values are JSON null/bool/number/string; timestamps and byte arrays are
-  stringified, json/array columns keep their structure.
+  stringified, json/array columns keep their structure. Integers beyond
+  ±(2^53 − 1) are strings, as are `NaN`, `Infinity` and `-Infinity`; a json/array value holding a number of 16 or
+  more digits is sent as its text.
 - Statements without a result set return empty `columns` and `rows_affected`.
 - `tx` is true while the connection has a transaction open afterwards (see
   below).

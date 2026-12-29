@@ -1333,6 +1333,44 @@ vim.cmd("only")
 local tree_ok, tree_err = pcall(require("sqledit.tree").close)
 step("tree: close as last window, no E444", tree_ok and win_opts() == want and vim.api.nvim_buf_get_name(0) == "", tree_err or win_opts())
 
+-- ------------------------------------------------------------- number text
+query_sync("CREATE TABLE nums (id integer primary key, f real, name text)")
+query_sync("INSERT INTO nums VALUES (123456789012345, 0.1 + 0.2, 'a'), (9007199254740992, 2, 'b'), (9007199254740993, 1.5, 'c')")
+capture_notify()
+vim.ui.input = function(_, cb)
+  cb("edited")
+end
+fresh_window()
+show("SELECT * FROM nums ORDER BY id DESC", test_conn, 3)
+step(
+  "nums: shown exactly, right-aligned",
+  grid_lines()[1]:match("^9007199254740993 │ ") ~= nil and grid_lines()[3]:match("^ 123456789012345 │ 0%.30000000000000004 │ a") ~= nil,
+  grid_text()
+)
+grid.edit_cell()
+drain(200)
+local _, nums = query_sync("SELECT name FROM nums ORDER BY id")
+step("nums: edit hits the exact id", vim.json.encode(nums.rows) == '[["a"],["b"],["edited"]]', vim.json.encode(nums.rows))
+vim.api.nvim_win_set_cursor(grid_win(), { 3, 0 })
+grid.yank("json")
+step("nums: json yank is exact", vim.fn.getreg('"') == '[{"id":123456789012345,"f":0.30000000000000004,"name":"a"}]', vim.fn.getreg('"'))
+for value, text in pairs({ [0] = "0", [-5] = "-5", [1.1] = "1.1", [1e15] = "1000000000000000", [1e300] = "1e+300", [2.5e-7] = "2.5e-07" }) do
+  step("nums: text of " .. text, transfer.to_text(value) == text, transfer.to_text(value))
+end
+
+query_sync("CREATE TABLE inf (id integer primary key, f real)")
+query_sync("INSERT INTO inf VALUES (1, 9e999), (2, -9e999), (3, 1.5)")
+show("SELECT * FROM inf ORDER BY id", test_conn)
+step("nums: infinity shown, still right-aligned", grid_text() == " 1 │  Infinity\n 2 │ -Infinity\n 3 │       1.5", grid_text())
+vim.api.nvim_win_set_cursor(grid_win(), { 3, 0 })
+grid.next_column()
+vim.ui.input = function(_, cb)
+  cb("-Infinity")
+end
+grid.edit_cell()
+drain(200)
+step("nums: edited infinity keeps its spelling", grid_lines()[3] == " 3 │ -Infinity", grid_lines()[3])
+
 -- line break in a column name (sqlite names expressions after their text)
 show("SELECT 1\n + 1", test_conn)
 step("header: line break in a column name", g_header():match("^1␤ %+ 1") ~= nil and g_winbar():match("1␤ %+ 1") ~= nil, g_header())

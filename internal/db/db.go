@@ -2,12 +2,16 @@
 package db
 
 import (
+	"bytes"
 	"context"
 	"database/sql/driver"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"regexp"
+	"strconv"
 	"time"
 )
 
@@ -116,15 +120,64 @@ func runScript(ctx context.Context, sql string, maxRows int, run func(ctx contex
 	return out
 }
 
+// the frontend holds numbers as float64: integers beyond this go out as strings
+const maxSafeInt = 1<<53 - 1
+
+var longNumberRe = regexp.MustCompile(`\d(\.?\d){15}`)
+
+// normalizeJSON keeps the structure, or returns the raw text when a number has too many digits for a float64.
+func normalizeJSON(raw []byte) any {
+	if longNumberRe.Match(raw) {
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.UseNumber()
+		for {
+			tok, err := dec.Token()
+			if err != nil {
+				break
+			}
+			if n, ok := tok.(json.Number); ok && longNumberRe.MatchString(string(n)) {
+				return string(raw)
+			}
+		}
+	}
+	return json.RawMessage(raw)
+}
+
+// normalizeFloat spells NaN and ±Infinity like postgres (JSON has no numbers for them), else returns v.
+func normalizeFloat(f float64, v any) any {
+	switch {
+	case math.IsNaN(f):
+		return "NaN"
+	case math.IsInf(f, 1):
+		return "Infinity"
+	case math.IsInf(f, -1):
+		return "-Infinity"
+	}
+	return v
+}
+
 // Normalize maps a driver value to nil/bool/number/string for JSON; exotic types are stringified.
 func Normalize(v any) any {
 	switch t := v.(type) {
 	case nil:
 		return nil
+	case int64:
+		if t > maxSafeInt || t < -maxSafeInt {
+			return strconv.FormatInt(t, 10)
+		}
+		return v
+	case uint64:
+		if t > maxSafeInt {
+			return strconv.FormatUint(t, 10)
+		}
+		return v
+	case float64:
+		return normalizeFloat(t, v)
+	case float32:
+		return normalizeFloat(float64(t), v)
 	case bool, string,
-		int, int8, int16, int32, int64,
-		uint, uint8, uint16, uint32, uint64,
-		float32, float64:
+		int, int8, int16, int32,
+		uint, uint8, uint16, uint32:
 		return v
 	case time.Time:
 		return t.Format("2006-01-02 15:04:05.999999999Z07:00")
@@ -143,7 +196,7 @@ func Normalize(v any) any {
 	}
 	// arrays, json columns, etc. — keep structure if it marshals
 	if b, err := json.Marshal(v); err == nil {
-		return json.RawMessage(b)
+		return normalizeJSON(b)
 	}
 	return fmt.Sprint(v)
 }

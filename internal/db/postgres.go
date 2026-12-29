@@ -1,6 +1,7 @@
 package db
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/Laischor/nvim-sql/internal/config"
@@ -220,6 +222,17 @@ func (c *PGConn) Script(ctx context.Context, sqlText string, maxRows int) (*Scri
 	}), nil
 }
 
+// pgJSONText returns a copy of a json/jsonb cell as sent (pgx decodes its numbers to float64), nil for the rest.
+func pgJSONText(fd pgconn.FieldDescription, raw []byte) []byte {
+	if raw == nil || (fd.DataTypeOID != pgtype.JSONOID && fd.DataTypeOID != pgtype.JSONBOID) {
+		return nil
+	}
+	if fd.DataTypeOID == pgtype.JSONBOID && fd.Format == pgtype.BinaryFormatCode {
+		raw = raw[1:] // version byte
+	}
+	return bytes.Clone(raw)
+}
+
 func pgQuery(ctx context.Context, q pgQuerier, sqlText string, params []any, maxRows int) (*Result, error) {
 	start := time.Now()
 	// no statement cache: its table oids go stale after SET search_path or DROP/CREATE
@@ -250,9 +263,14 @@ func pgQuery(ctx context.Context, q pgQuerier, sqlText string, params []any, max
 		if err != nil {
 			return nil, err
 		}
+		raw := rows.RawValues()
 		row := make([]any, len(vals))
 		for i, v := range vals {
-			row[i] = Normalize(v)
+			if text := pgJSONText(flds[i], raw[i]); text != nil {
+				row[i] = normalizeJSON(text)
+			} else {
+				row[i] = Normalize(v)
+			}
 		}
 		res.Rows = append(res.Rows, row)
 	}

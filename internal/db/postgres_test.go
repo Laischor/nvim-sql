@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"encoding/json"
 	"net/url"
 	"os"
 	"strconv"
@@ -154,6 +155,29 @@ func TestPGEndToEnd(t *testing.T) {
 	}
 	if a, b := sr.Results[1].Columns[0].TableOID, sr.Results[4].Columns[0].TableOID; a == 0 || a == b {
 		t.Fatalf("stale table oid: %d, %d", a, b)
+	}
+
+	// numbers a float64 cannot hold survive, in plain and json columns
+	res, err = conn.Query(ctx, `SELECT 9007199254740993::int8, 5::int8,
+		'{"n": 9007199254740993}'::jsonb, '{"n": 5}'::jsonb, '{"n": 9007199254740993}'::json, NULL::jsonb`, nil, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := json.Marshal(res.Rows[0])
+	want := `["9007199254740993",5,"{\"n\": 9007199254740993}",{"n":5},"{\"n\": 9007199254740993}",null]`
+	if string(got) != want {
+		t.Fatalf("big numbers:\n got %s\nwant %s", got, want)
+	}
+
+	// NaN and ±Infinity: readable, encodable, and accepted back as text params
+	res, err = conn.Query(ctx, `SELECT 'NaN'::float8, 'Infinity'::float8, '-Infinity'::float4, 1.5::float8,
+		'NaN'::numeric, '{NaN,1}'::float8[], $1::float8 = 'NaN', $2::float8 = '-Infinity'`, []any{"NaN", "-Infinity"}, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err = json.Marshal(res.Rows[0])
+	if want := `["NaN","Infinity","-Infinity",1.5,"NaN","[NaN 1]",true,true]`; err != nil || string(got) != want {
+		t.Fatalf("non-finite floats: %v\n got %s\nwant %s", err, got, want)
 	}
 
 	name := func() string {

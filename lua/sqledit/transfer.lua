@@ -1,20 +1,32 @@
--- Serialize grid rows to CSV/JSON/INSERT and parse CSV/JSON back —
--- the transport for copying rows between connections via registers.
---
--- NULL round-trips: CSV writes NULL as an unquoted empty field and an
--- empty string as "", the parser keeps them apart. JSON uses null.
+-- Grid rows to CSV/JSON/INSERT and CSV/JSON back, for copying between connections via registers.
 local M = {}
 
 local function is_null(v)
   return v == nil or v == vim.NIL
 end
 
+---@return string shortest text that reads back as the same number (tostring stops at 14 digits)
+local function number_text(n)
+  if n % 1 == 0 and math.abs(n) < 2 ^ 53 then
+    return ("%d"):format(n)
+  end
+  for digits = 15, 16 do
+    local s = ("%." .. digits .. "g"):format(n)
+    if tonumber(s) == n then
+      return s
+    end
+  end
+  return ("%.17g"):format(n)
+end
+
+---@return string lossless text of a non-NULL cell
 local function cell_string(v)
   if type(v) == "table" then
     return vim.json.encode(v)
   end
-  return tostring(v)
+  return type(v) == "number" and number_text(v) or tostring(v)
 end
+M.to_text = cell_string
 
 local function csv_field(v)
   if is_null(v) then
@@ -27,8 +39,7 @@ local function csv_field(v)
   return s
 end
 
----@param cols string[] column names
----@param rows any[][] cell values (vim.NIL for NULL)
+---@return string CSV with header; NULL = unquoted empty field, empty string = ""
 function M.to_csv(cols, rows)
   local lines = { table.concat(vim.tbl_map(csv_field, cols), ",") }
   for _, row in ipairs(rows) do
@@ -44,14 +55,15 @@ end
 function M.to_json(cols, rows)
   local objs = {}
   for _, row in ipairs(rows) do
-    local obj = {}
+    local fields = {}
     for i, name in ipairs(cols) do
       local v = row[i]
-      obj[name] = is_null(v) and vim.NIL or v
+      local text = is_null(v) and "null" or type(v) == "number" and number_text(v) or vim.json.encode(v)
+      fields[i] = vim.json.encode(name) .. ":" .. text
     end
-    table.insert(objs, obj)
+    table.insert(objs, "{" .. table.concat(fields, ",") .. "}")
   end
-  return vim.json.encode(objs)
+  return "[" .. table.concat(objs, ",") .. "]"
 end
 
 local function sql_literal(v)
@@ -59,7 +71,7 @@ local function sql_literal(v)
     return "NULL"
   end
   if type(v) == "number" then
-    return tostring(v)
+    return number_text(v)
   end
   return "'" .. cell_string(v):gsub("'", "''") .. "'"
 end
